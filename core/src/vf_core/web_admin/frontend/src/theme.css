@@ -648,3 +648,40 @@ body {
   color: #fcd34d;
   border-color: rgba(245, 158, 11, 0.3);
 }
+
+/* Restart dialog */
+.restart-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1rem;
+  background-color: rgba(15, 23, 30, 0.6);
+}
+
+.restart-dialog {
+  max-width: 26rem;
+  width: 100%;
+  margin: 0;
+}
+
+.restart-dialog h3 {
+  margin-bottom: 0.75rem;
+}
+
+.restart-dialog p {
+  margin-bottom: 1.25rem;
+}
+
+.restart-actions {
+  display: flex;
+  gap: 0.5rem;
+  justify-content: flex-end;
+}
+
+.restart-actions button {
+  width: auto;
+  margin: 0;
+}

@@ -171,6 +171,31 @@ export async function setSystemValue(key, value) {
   return res.json()
 }
 
+export async function restartSystem() {
+  const res = await apiFetch('/api/system/restart', { method: 'POST' })
+  if (!res.ok) throw new Error('Failed to request restart')
+  return res.json()
+}
+
+export async function waitForBackend({ timeoutMs = 60000, intervalMs = 1000 } = {}) {
+  const deadline = Date.now() + timeoutMs
+
+  // The server takes a bit of time to go down, wait so we
+  // don't do the check too early and get a false positive
+  await new Promise((r) => setTimeout(r, 2000))
+
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch('/api/auth/status', { cache: 'no-store' })
+      if (res.ok) return true
+    } catch {
+      // Connection refused while it is down - expected, keep polling.
+    }
+    await new Promise((r) => setTimeout(r, intervalMs))
+  }
+  return false
+}
+
 // -------------------------------------------------------
 // Network endpoints
 // -------------------------------------------------------
