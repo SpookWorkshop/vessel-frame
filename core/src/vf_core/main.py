@@ -148,6 +148,15 @@ async def run(argv: list[str] | None = None) -> int:
         logger.exception(f"Failed to load config from {args.config}")
         return 1
 
+    plugin_manager = PluginManager(
+        registry=plugin_registry,
+        config_manager=config_manager,
+        bus=bus,
+        vessel_manager=vessel_manager,
+        asset_manager=asset_manager,
+        data_dir=args.data_dir,
+    )
+
     admin_task: asyncio.Task | None = None
 
     try:
@@ -159,36 +168,7 @@ async def run(argv: list[str] | None = None) -> int:
         await vessel_repo.start()
         await vessel_manager.start()
 
-        sources = await _init_plugins(
-            config_manager, plugin_manager, bus, "sources", GROUP_SOURCES, logger, args.data_dir
-        )
-        processors = await _init_plugins(
-            config_manager, plugin_manager, bus, "processors", GROUP_PROCESSORS, logger, args.data_dir
-        )
-        controllers = await _init_plugins(
-            config_manager, plugin_manager, bus, "controllers", GROUP_CONTROLLERS, logger, args.data_dir
-        )
-
-        if not sources:
-            logger.warning("No sources started")
-
-        # Set up the renderer
-        # configured_renderers is an array to conform to the same patterns as other plugins
-        # but only one renderer can be active, so we take the first one from the list.
-        configured_renderers = config_manager.get("plugins.renderer", None)
-        if configured_renderers:
-            configured_renderer = configured_renderers[0]
-            renderer_config = config_manager.get(configured_renderer)
-            kwargs = dict(renderer_config) if isinstance(renderer_config, dict) else {}
-            kwargs["data_dir"] = args.data_dir
-            renderer: RendererPlugin = plugin_manager.create(
-                GROUP_RENDERER, configured_renderer, **kwargs
-            )
-
-            screen_manager = ScreenManager(bus, plugin_manager, renderer, vessel_manager, cm=config_manager, asset_manager=asset_manager, data_dir=args.data_dir)
-            await screen_manager.start()
-        else:
-            logger.warning("No renderer created")
+        await plugin_manager.start()
 
         logger.info("System running. Press Ctrl+C to stop.")
 
@@ -214,26 +194,7 @@ async def run(argv: list[str] | None = None) -> int:
 
         # Cleanup all plugins
         logger.info("Stopping plugins...")
-        for source in sources:
-            try:
-                await source.stop()
-            except Exception:
-                logger.exception("Error stopping source")
-
-        for processor in processors:
-            try:
-                await processor.stop()
-            except Exception:
-                logger.exception("Error stopping processor")
-
-        for controller in controllers:
-            try:
-                await controller.stop()
-            except Exception:
-                logger.exception("Error stopping controller")
-
-        if screen_manager is not None:
-            await screen_manager.stop()
+        await plugin_manager.stop()
         await bus.shutdown()
 
         logger.info("Shutdown complete.")

@@ -1,161 +1,209 @@
+"""PluginManager creates and holds refs to active plugin instances.
+
+Screens are the exception because they're ScreenManager, which handles
+activation and navigation. PluginManager holds a ScreenManager instace
+and delegates screen actions to it.
+"""
+
+from __future__ import annotations
+
 import logging
-from collections.abc import Callable, Iterable
-from importlib.metadata import EntryPoint, entry_points
+from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
-from .plugin_types import GROUP_SCHEMAS, ConfigFieldType
+from .asset_manager import AssetManager
+from .config_manager import ConfigManager
+from .message_bus import MessageBus
+from .plugin_registry import PluginRegistry
+from .plugin_types import PLUGIN_GROUPS, Plugin, RendererPlugin
+from .screen_manager import ScreenManager
+from .vessel_manager import VesselManager
+
+# Categories whose plugins are managed by plugin manager.
+# Renderers are singletons with no start/stop, screens are managed
+# by ScreenManager, everything else should be managed here.
+SIMPLE_CATEGORIES = ("sources", "processors", "controllers")
+
+
+@dataclass
+class LoadedPlugin:
+    """A plugin instance that is currently running, with the metadata needed to rebuild it."""
+
+    name: str
+    category: str
+    group: str
+    instance: Plugin
 
 
 class PluginManager:
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        registry: PluginRegistry,
+        config_manager: ConfigManager,
+        bus: MessageBus,
+        vessel_manager: VesselManager,
+        asset_manager: AssetManager,
+        data_dir: Path,
+    ) -> None:
         self._logger = logging.getLogger(__name__)
-        self._entry_points_cache: dict[str, list[EntryPoint]] = {}
+        self._registry = registry
+        self._cm = config_manager
+        self._bus = bus
+        self._vm = vessel_manager
+        self._asset_manager = asset_manager
+        self._data_dir = data_dir
 
-    def iter_entry_points(self, group: str) -> Iterable[EntryPoint]:
+        # Insertion-ordered, shutdown works through the categories in start order.
+        self._plugins: dict[str, LoadedPlugin] = {}
+        self._renderer: RendererPlugin | None = None
+        self._screen_manager: ScreenManager | None = None
+
+    @property
+    def screen_manager(self) -> ScreenManager | None:
+        """The active ScreenManager or None if no renderer was configured."""
+        return self._screen_manager
+
+    def get(self, name: str) -> LoadedPlugin | None:
         """
-        Iterate over registered plugin entry points for a given group.
-
-        Caches discovered entry points to avoid repeated lookups. Subsequent calls
-        for the same group use the cached results.
+        Look up a running plugin by its entry point name.
 
         Args:
-            group (str): The entry point group name to search for.
+            name (str): Entry point name of the plugin.
 
         Returns:
-            Iterable[EntryPoint]: An iterator over the matching entry points.
+            LoadedPlugin | None: The running plugin, or None if it is not running.
         """
-        if group not in self._entry_points_cache:
-            self._entry_points_cache[group] = list(entry_points().select(group=group))
+        return self._plugins.get(name)
 
-        return iter(self._entry_points_cache[group])
-
-    def empty_cache(self, group: str | None = None) -> None:
+    def running(self, category: str | None = None) -> list[LoadedPlugin]:
         """
-        Clear cached plugin entry points.
-
-        If a group is provided, only that group's cache is cleared. If no group is
-        specified, the entire entry point cache is emptied.
+        List running plugins, optionally filtered to a category.
 
         Args:
-            group (str | None): The name of the entry point group to clear,
-                or None to clear all groups.
-        """
-        if group is None:
-            self._entry_points_cache.clear()
-            self._logger.debug("Cleared entire entry points cache")
-        else:
-            self._entry_points_cache.pop(group, None)
-            self._logger.debug(f"Cleared entry points cache for group '{group}'")
-
-    def names(self, group: str) -> list[str]:
-        """
-        Return the names of all plugin entry points in a given group.
-
-        Args:
-            group (str): The entry point group to list names for.
+            category (str | None): Category to filter by, or None for all.
 
         Returns:
-            list[str]: A list of entry point names within the specified group.
+            list[LoadedPlugin]: The matching running plugins, in start order.
         """
-        return [ep.name for ep in self.iter_entry_points(group)]
+        return [
+            loaded
+            for loaded in self._plugins.values()
+            if category is None or loaded.category == category
+        ]
 
-    def load_factory(self, group: str, name: str) -> Callable[..., Any]:
+    async def start(self) -> None:
         """
-        Load a plugin factory function by name from a given entry point group.
+        Build and start all plugins that are enabled in the config.
 
-        Searches all entry points within the specified group for a matching name.
-        If found, the entry point is loaded and returned as a callable factory.
-        Raises a KeyError if the plugin name is not found.
-
-        Args:
-            group (str): The entry point group containing the plugin.
-            name (str): The name of the plugin to load.
-
-        Returns:
-            Callable[..., Any]: The loaded plugin factory callable.
-
-        Raises:
-            KeyError: If no plugin with the given name exists in the group.
+        Sources, processors and controllers are started in that order, followed
+        by the renderer and its ScreenManager. Failures for an individual plugin
+        are logged and skipped so they don't stop the rest from working.
         """
-        for ep in self.iter_entry_points(group):
-            if ep.name == name:
-                self._logger.debug(f"Loading plugin '{name}' from '{group}'")
-                return ep.load()
+        for category in SIMPLE_CATEGORIES:
+            await self._start_category(category)
 
-        available = self.names(group)
-        raise KeyError(
-            f"Plugin '{name}' not found in group '{group}'. "
-            f"Available: {', '.join(available) if available else 'none'}"
-        )
+        if not self.running("sources"):
+            self._logger.warning("No sources started")
 
-    def create(self, group: str, name: str, **kwargs: Any) -> Any:
+        await self._start_renderer()
+
+    async def stop(self) -> None:
         """
-        Instantiate a plugin using its registered factory.
-
-        Loads the plugin factory from the specified entry point group and
-        instantiates it with the provided keyword arguments. Config values
-        are coerced to the types declared in the plugin's schema before
-        being passed to the factory.
-
-        Args:
-            group (str): The entry point group containing the plugin.
-            name (str): The name of the plugin to instantiate.
-            **kwargs (Any): Keyword arguments passed to the plugin factory.
-
-        Returns:
-            Any: The instantiated plugin object.
+        Stop all running plugins, then the ScreenManager.
         """
-        factory = self.load_factory(group, name)
-        kwargs = self._coerce_kwargs(name, kwargs)
-        plugin = factory(**kwargs)
-
-        self._logger.info(f"Created plugin '{name}': {type(plugin).__name__}")
-
-        return plugin
-
-    def _coerce_kwargs(self, name: str, kwargs: dict[str, Any]) -> dict[str, Any]:
-        """
-        Coerce plugin kwargs to the types declared in the plugin's schema.
-
-        Falls back to returning kwargs unchanged if no schema is found or
-        coercion fails for a given field.
-
-        Args:
-            name (str): Plugin name used to look up the schema.
-            kwargs (dict[str, Any]): Raw kwargs to coerce.
-
-        Returns:
-            dict[str, Any]: Kwargs with values coerced to declared types.
-        """
-        try:
-            schema_func = self.load_factory(GROUP_SCHEMAS, name)
-            schema = schema_func()
-        except KeyError:
-            return kwargs
-        except Exception:
-            self._logger.warning(f"Failed to load schema for '{name}', skipping type coercion")
-            return kwargs
-
-        coerced = dict(kwargs)
-        for field in schema.fields:
-            if field.key not in coerced:
-                continue
-            value = coerced[field.key]
+        for loaded in list(self._plugins.values()):
             try:
-                ft = field.field_type
-                if ft == ConfigFieldType.INTEGER:
-                    coerced[field.key] = int(value)
-                elif ft == ConfigFieldType.FLOAT:
-                    coerced[field.key] = float(value)
-                elif ft == ConfigFieldType.BOOLEAN:
-                    if not isinstance(value, bool):
-                        coerced[field.key] = str(value).lower() in ("true", "1", "yes")
-                elif ft in (ConfigFieldType.STRING, ConfigFieldType.COLOUR,
-                            ConfigFieldType.FILE, ConfigFieldType.SELECT):
-                    coerced[field.key] = str(value)
+                await loaded.instance.stop()
             except Exception:
-                self._logger.warning(
-                    f"Failed to coerce '{field.key}' to {field.field_type} for plugin '{name}'"
+                self._logger.exception(
+                    f"Error stopping plugin '{loaded.name}' ({loaded.category})"
                 )
 
-        return coerced
+        if self._screen_manager is not None:
+            try:
+                await self._screen_manager.stop()
+            except Exception:
+                self._logger.exception("Error stopping screen manager")
+            self._screen_manager = None
+
+        self._plugins.clear()
+        self._renderer = None
+
+    async def _start_category(self, category: str) -> None:
+        """
+        Build and start all enabled plugins for a single category.
+
+        Args:
+            category (str): The config category.
+        """
+        group = PLUGIN_GROUPS[category]
+
+        for plugin_name in self._cm.get(f"plugins.{category}", []):
+            try:
+                plugin: Plugin = self._registry.create(
+                    group, plugin_name, **self._plugin_kwargs(plugin_name)
+                )
+                await plugin.start()
+
+                self._plugins[plugin_name] = LoadedPlugin(
+                    name=plugin_name,
+                    category=category,
+                    group=group,
+                    instance=plugin,
+                )
+                self._logger.info(f"Started plugin '{plugin_name}' ({category})")
+            except Exception:
+                self._logger.exception(f"Failed to start plugin '{plugin_name}' ({category})")
+
+    async def _start_renderer(self) -> None:
+        """
+        Build the configured renderer and pass it to a new ScreenManager.
+
+        plugins.renderer is a list for consistency with the other categories,
+        but only one renderer can be active. If multiple are active then only the
+        first one is used
+        """
+        configured = self._cm.get("plugins.renderer", None)
+
+        if not configured:
+            self._logger.warning("No renderer created")
+            return
+
+        renderer_name = configured[0]
+        renderer_config = self._cm.get(renderer_name)
+        kwargs = dict(renderer_config) if isinstance(renderer_config, dict) else {}
+        kwargs["data_dir"] = self._data_dir
+
+        self._renderer = self._registry.create(
+            PLUGIN_GROUPS["renderer"], renderer_name, **kwargs
+        )
+
+        self._screen_manager = ScreenManager(
+            self._bus,
+            self._registry,
+            self._renderer,
+            self._vm,
+            cm=self._cm,
+            asset_manager=self._asset_manager,
+            data_dir=self._data_dir,
+        )
+        await self._screen_manager.start()
+
+    def _plugin_kwargs(self, plugin_name: str) -> dict[str, Any]:
+        """
+        Build the constructor kwargs for a plugin from its config section.
+
+        Args:
+            plugin_name (str): Entry point name of the plugin.
+
+        Returns:
+            dict[str, Any]: The plugin's config plus the shared core services.
+        """
+        plugin_config = self._cm.get(plugin_name)
+        kwargs = dict(plugin_config) if isinstance(plugin_config, dict) else {}
+        kwargs["bus"] = self._bus
+        kwargs["data_dir"] = self._data_dir
+
+        return kwargs
