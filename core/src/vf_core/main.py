@@ -24,15 +24,7 @@ from .config_manager import ConfigManager
 from .message_bus import MessageBus
 from .network_manager import NetworkManager
 from .plugin_manager import PluginManager
-from .plugin_types import (
-    GROUP_CONTROLLERS,
-    GROUP_PROCESSORS,
-    GROUP_RENDERER,
-    GROUP_SOURCES,
-    Plugin,
-    RendererPlugin,
-)
-from .screen_manager import ScreenManager
+from .plugin_registry import PluginRegistry
 from .vessel_manager import VesselManager
 from .vessel_repository import VesselRepository
 from .web_admin import auth
@@ -124,54 +116,6 @@ def _init_logger(level: str, log_path: Path):
             logging.getLogger(__name__).exception("Failed to set up file logging")
 
 
-async def _init_plugins(
-    config_manager: ConfigManager,
-    plugin_manager: PluginManager,
-    bus: MessageBus,
-    plugin_type: str,
-    entry_point_group: str,
-    logger: logging.Logger,
-    data_dir: Path,
-) -> list[Plugin]:
-    """
-    Instantiate and start plugins of a given type from configuration.
-
-    Reads the configured plugin names, resolves each via the plugin manager,
-    starts them and returns the list of running plugin instances.
-
-    Args:
-        config_manager (ConfigManager): Source of plugin configuration.
-        plugin_manager (PluginManager): Used to create plugin instances from entry points.
-        bus (MessageBus): Injected into each plugin's constructor kwargs.
-        plugin_type (str): The category to load the plugin from " (e.g., "sources", "processors").
-        entry_point_group (str): The Python entry point group to resolve.
-        logger (logging.Logger): Logger for status and error messages.
-
-    Returns:
-        list[Plugin]: Successfully started plugin instances (may be empty).
-    """
-
-    plugins: list[Plugin] = []
-    configured_plugins = config_manager.get(f"plugins.{plugin_type}", [])
-
-    for plugin_name in configured_plugins:
-        try:
-            plugin_config = config_manager.get(plugin_name)
-            kwargs = dict(plugin_config) if isinstance(plugin_config, dict) else {}
-            kwargs["bus"] = bus
-            kwargs["data_dir"] = data_dir
-
-            plugin = plugin_manager.create(entry_point_group, plugin_name, **kwargs)
-            await plugin.start()
-            plugins.append(plugin)
-
-            logger.info(f"Started plugin '{plugin_name}' ({plugin_type})")
-        except Exception:
-            logger.exception(f"Failed to start plugin '{plugin_name}' ({plugin_type})")
-
-    return plugins
-
-
 async def run(argv: list[str] | None = None) -> int:
     """Application entry coroutine: start services, load plugins and run until stopped.
 
@@ -190,7 +134,7 @@ async def run(argv: list[str] | None = None) -> int:
     stop_event = asyncio.Event()
     config_manager = ConfigManager(args.config)
     bus = MessageBus()
-    plugin_manager = PluginManager()
+    plugin_registry = PluginRegistry()
     vessel_repo = VesselRepository(args.db)
     vessel_manager = VesselManager(bus, vessel_repo)
     network_manager = NetworkManager()
@@ -205,13 +149,9 @@ async def run(argv: list[str] | None = None) -> int:
         return 1
 
     admin_task: asyncio.Task | None = None
-    sources: list[Plugin] = []
-    processors: list[Plugin] = []
-    controllers: list[Plugin] = []
-    screen_manager: ScreenManager | None = None
 
     try:
-        admin_task = asyncio.create_task(start_admin_server(config_manager, plugin_manager, network_manager, host="0.0.0.0"))
+        admin_task = asyncio.create_task(start_admin_server(config_manager, plugin_registry, plugin_manager, network_manager, host="0.0.0.0"))
         admin_task.add_done_callback(
             partial(_log_admin_status, logger=logger)
         )

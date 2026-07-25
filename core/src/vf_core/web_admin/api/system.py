@@ -4,8 +4,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from vf_core.config_manager import ConfigManager
-from vf_core.plugin_manager import PluginManager
-from vf_core.web_admin.dependencies import get_config_manager, get_plugin_manager, verify_token
+from vf_core.web_admin.dependencies import get_config_manager, verify_token
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -49,7 +48,6 @@ async def get_config(cm: ConfigManager = Depends(get_config_manager)):
 async def update_config(
     update: ConfigUpdate,
     cm: ConfigManager = Depends(get_config_manager),
-    pm: PluginManager = Depends(get_plugin_manager),
 ):
     """
     Update a system config value and save the changes.
@@ -57,7 +55,6 @@ async def update_config(
     Args:
         update (ConfigUpdate): The config key and value to update.
         cm (ConfigManager): Injected config manager dependency.
-        pm (PluginManager): Injected plugin manager dependency.
 
     Returns:
         ConfigUpdateResponse: Confirmation of the updated value.

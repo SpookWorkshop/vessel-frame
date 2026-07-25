@@ -8,7 +8,7 @@ from vf_core.config_manager import ConfigManager
 from .asset_manager import AssetManager
 from .error_screen import ErrorScreen
 from .message_bus import MessageBus
-from .plugin_manager import PluginManager
+from .plugin_registry import PluginRegistry
 from .plugin_types import GROUP_SCREENS, RendererPlugin, ScreenPlugin
 from .vessel_manager import VesselManager
 
@@ -17,7 +17,7 @@ class ScreenManager:
     def __init__(
         self,
         bus: MessageBus,
-        pm: PluginManager,
+        registry: PluginRegistry,
         renderer: RendererPlugin,
         vm: VesselManager,
         cm: ConfigManager,
@@ -26,7 +26,7 @@ class ScreenManager:
     ) -> None:
         self._logger = logging.getLogger(__name__)
         self._bus = bus
-        self._pm = pm
+        self._registry = registry
         self._screens: list[ScreenPlugin] = []
         self._renderer = renderer
         self._vm = vm
@@ -67,7 +67,7 @@ class ScreenManager:
                 if "mapbox_api_key" not in kwargs:
                     kwargs["mapbox_api_key"] = system_config.get("mapbox_api_key", "")
 
-                screen: ScreenPlugin = self._pm.create(
+                screen: ScreenPlugin = self._registry.create(
                     GROUP_SCREENS,
                     screen_name,
                     renderer=self._renderer,

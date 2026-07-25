@@ -34,6 +34,16 @@ GROUP_RENDERER = "vesselframe.plugins.renderer"
 GROUP_SCREENS = "vesselframe.plugins.screens"
 GROUP_SCHEMAS = "vesselframe.config.schemas"
 
+# Maps the plugin category used in config and admin panel
+# to the entry point group for each plugin category
+PLUGIN_GROUPS = {
+    "sources": GROUP_SOURCES,
+    "processors": GROUP_PROCESSORS,
+    "renderer": GROUP_RENDERER,
+    "screens": GROUP_SCREENS,
+    "controllers": GROUP_CONTROLLERS,
+}
+
 
 @runtime_checkable
 class Plugin(Protocol):
