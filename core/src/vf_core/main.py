@@ -14,11 +14,11 @@ import logging
 import os
 import signal
 import sys
-from contextlib import suppress
 from functools import partial
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+from .app_control import AppControl
 from .asset_manager import AssetManager
 from .config_manager import ConfigManager
 from .message_bus import MessageBus
@@ -29,6 +29,9 @@ from .vessel_manager import VesselManager
 from .vessel_repository import VesselRepository
 from .web_admin import auth
 from .web_admin.main import start_admin_server
+
+# How long to wait for clean shutdown before forcing it
+ADMIN_SHUTDOWN_TIMEOUT = 5.0
 
 
 def _default_data_dir() -> Path:
@@ -59,7 +62,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 
 def _log_admin_status(
-    task: asyncio.Task, logger: logging.Logger
+    task: asyncio.Task, logger: logging.Logger, control: AppControl
 ) -> None:
     """
     Log the outcome if the admin server exits unexpectedly.
@@ -67,8 +70,8 @@ def _log_admin_status(
     Logs a warning when the task stops cleanly but unexpectedly and logs an
     exception on crash.
     """
-    if task.cancelled():
-        # Manual shutdown - nothing to report
+    if task.cancelled() or control.stopping:
+        # Requested shutdown or restart - nothing to report
         return
 
     try:
@@ -130,8 +133,8 @@ async def run(argv: list[str] | None = None) -> int:
     _init_logger(args.log_level, args.log_path)
     logger = logging.getLogger(__name__)
 
-    # Setup stop event for graceful shutdown
-    stop_event = asyncio.Event()
+    # Handles requests to stop or restart, from signals or the admin panel
+    control = AppControl()
     config_manager = ConfigManager(args.config)
     bus = MessageBus()
     plugin_registry = PluginRegistry()
@@ -160,9 +163,9 @@ async def run(argv: list[str] | None = None) -> int:
     admin_task: asyncio.Task | None = None
 
     try:
-        admin_task = asyncio.create_task(start_admin_server(config_manager, plugin_registry, plugin_manager, network_manager, host="0.0.0.0"))
+        admin_task = asyncio.create_task(start_admin_server(config_manager, plugin_registry, plugin_manager, network_manager, control, host="0.0.0.0"))
         admin_task.add_done_callback(
-            partial(_log_admin_status, logger=logger)
+            partial(_log_admin_status, logger=logger, control=control)
         )
 
         await vessel_repo.start()
@@ -175,22 +178,34 @@ async def run(argv: list[str] | None = None) -> int:
         if sys.platform != "win32":
             loop = asyncio.get_running_loop()
             for sig in (signal.SIGINT, signal.SIGTERM):
-                loop.add_signal_handler(sig, stop_event.set)
+                loop.add_signal_handler(sig, control.request_shutdown)
 
-        await stop_event.wait()
+        await control.wait()
     except KeyboardInterrupt:
         logger.info("Received shutdown signal")
     finally:
+        if control.restart_requested:
+            logger.info("Restarting - the service manager will start a new process...")
         logger.info("Shutting down...")
+
+        # If we got here via an exception rather than a request, the admin server
+        # is still waiting on the control, so tell it to wind down too.
+        if not control.stopping:
+            control.request_shutdown()
+
         await vessel_repo.stop()
         await vessel_manager.stop()
 
-        # Stop the admin server
+        # Stop the admin server. It closes itself once the control is set, so
+        # give it a moment to drain connections before forcing the issue.
         logger.info("Stopping admin server...")
         if admin_task is not None and not admin_task.done():
-            admin_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await admin_task
+            try:
+                await asyncio.wait_for(admin_task, timeout=ADMIN_SHUTDOWN_TIMEOUT)
+            except TimeoutError:
+                logger.warning("Admin server did not stop in time, cancelled it")
+            except asyncio.CancelledError:
+                pass
 
         # Cleanup all plugins
         logger.info("Stopping plugins...")

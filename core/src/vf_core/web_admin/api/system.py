@@ -3,11 +3,15 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
+from vf_core.app_control import AppControl
 from vf_core.config_manager import ConfigManager
-from vf_core.web_admin.dependencies import get_config_manager, verify_token
+from vf_core.web_admin.dependencies import get_app_control, get_config_manager, verify_token
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
+
+# Short delay so the response can get back to the caller before the server shuts down
+RESTART_DELAY_SECONDS = 0.5
 
 # Keys writable under the [SYSTEM] config section. Unlike plugin config, SYSTEM
 # has no per-field schema, so we gate writes against an explicit allowlist.
@@ -79,3 +83,20 @@ async def update_config(
         return {"success": True, "key": update.key, "value": update.value}
     except Exception as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
+
+
+@router.post("/restart", dependencies=[Depends(verify_token)])
+async def restart(control: AppControl = Depends(get_app_control)):
+    """
+    Get the app to restart so settings changes can take effect
+
+    Args:
+        control (AppControl): Injected stop/restart control.
+
+    Returns:
+        dict: Confirmation, with the delay so the client knows when to reconnect.
+    """
+    logger.info("Restart requested via admin panel")
+    control.request_restart(delay=RESTART_DELAY_SECONDS)
+
+    return {"success": True, "restarting_in": RESTART_DELAY_SECONDS}
