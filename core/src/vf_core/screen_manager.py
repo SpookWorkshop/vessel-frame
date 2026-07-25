@@ -27,7 +27,7 @@ class ScreenManager:
         self._logger = logging.getLogger(__name__)
         self._bus = bus
         self._registry = registry
-        self._screens: list[ScreenPlugin] = []
+        self._screens: dict[str, ScreenPlugin] = {}
         self._renderer = renderer
         self._vm = vm
         self._cm = cm
@@ -77,7 +77,7 @@ class ScreenManager:
                     data_dir=self._data_dir,
                     **kwargs
                 )
-                self._screens.append(screen)
+                self._screens[screen_name] = screen
                 self._logger.info(f"Loaded screen: {screen_name}")
             except Exception:
                 self._logger.exception(f"Failed to load screen '{screen_name}'")
@@ -86,11 +86,15 @@ class ScreenManager:
         self._error_task = asyncio.create_task(self._error_loop())
         self._cleared_task = asyncio.create_task(self._cleared_loop())
 
-        if self._screens:
-            self._active_screen = self._screens[0]
-            await self._active_screen.activate()
-        else:
+        if not self._screens:
             self._logger.warning("No screens loaded")
+            return
+
+        self._active_screen = self._ordered()[0]
+        try:
+            await self._active_screen.activate()
+        except Exception:
+            self._logger.exception("Failed to activate initial screen")
 
     async def stop(self) -> None:
         """Stop both loop tasks and deactivate the active screen."""
@@ -105,6 +109,18 @@ class ScreenManager:
                 await self._active_screen.deactivate()
             except Exception:
                 self._logger.exception("Error deactivating screen")
+
+    def get(self, name: str) -> ScreenPlugin | None:
+        """Look up a loaded screen by its entry point name."""
+        return self._screens.get(name)
+
+    def names(self) -> list[str]:
+        """Entry point names of the loaded screens, in navigation order."""
+        return list(self._screens)
+
+    def _ordered(self) -> list[ScreenPlugin]:
+        """Loaded screens in navigation order."""
+        return list(self._screens.values())
 
     async def _command_loop(self) -> None:
         """Listen for screen navigation commands."""
@@ -193,7 +209,7 @@ class ScreenManager:
         self._in_error = False
         self._error_recoverable = False
 
-        screen = self._previous_screen or (self._screens[0] if self._screens else None)
+        screen = self._previous_screen or (self._ordered()[0] if self._screens else None)
         self._previous_screen = None
 
         if screen is None:
@@ -208,24 +224,33 @@ class ScreenManager:
 
     async def _show_next_screen(self) -> None:
         """Switch to next screen."""
-        if not self._screens or len(self._screens) <= 1 or self._active_screen is None:
-            return
-
-        current_index = self._screens.index(self._active_screen)
-        await self._switch_to_screen((current_index + 1) % len(self._screens))
+        await self._step_screen(1)
 
     async def _show_previous_screen(self) -> None:
         """Switch to previous screen."""
-        if not self._screens or len(self._screens) <= 1 or self._active_screen is None:
+        await self._step_screen(-1)
+
+    async def _step_screen(self, offset: int) -> None:
+        """Switch to a screen 'offset' places from the active one (wrapping)."""
+        screens = self._ordered()
+
+        if len(screens) <= 1 or self._active_screen is None:
             return
 
-        current_index = self._screens.index(self._active_screen)
-        await self._switch_to_screen((current_index - 1) % len(self._screens))
+        try:
+            current_index = screens.index(self._active_screen)
+        except ValueError:
+            # Active screen is not in the list (system screen like the error display)
+            return
+
+        await self._switch_to_screen((current_index + offset) % len(screens))
 
     async def _switch_to_screen(self, target_index: int) -> None:
         """Switch to a specific screen."""
+        target = self._ordered()[target_index]
+
         self._logger.info(
-            f"Switching from '{type(self._active_screen).__name__ if self._active_screen else 'None'}' to '{type(self._screens[target_index]).__name__}'"
+            f"Switching from '{type(self._active_screen).__name__ if self._active_screen else 'None'}' to '{type(target).__name__}'"
         )
 
         if self._active_screen:
@@ -233,5 +258,5 @@ class ScreenManager:
                 await self._active_screen.deactivate()
             except Exception:
                 self._logger.exception("Error deactivating screen during switch")
-        self._active_screen = self._screens[target_index]
+        self._active_screen = target
         await self._active_screen.activate()

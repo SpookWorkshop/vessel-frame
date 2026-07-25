@@ -16,7 +16,7 @@ from .asset_manager import AssetManager
 from .config_manager import ConfigManager
 from .message_bus import MessageBus
 from .plugin_registry import PluginRegistry
-from .plugin_types import PLUGIN_GROUPS, Plugin, RendererPlugin
+from .plugin_types import PLUGIN_GROUPS, Plugin, RendererPlugin, ScreenPlugin
 from .screen_manager import ScreenManager
 from .vessel_manager import VesselManager
 
@@ -33,7 +33,7 @@ class LoadedPlugin:
     name: str
     category: str
     group: str
-    instance: Plugin
+    instance: Plugin | ScreenPlugin
 
 
 class PluginManager:
@@ -69,13 +69,25 @@ class PluginManager:
         """
         Look up a running plugin by its entry point name.
 
+        ScreenManager holds the screens so we pass through to there rather than
+        having multiple external places to query from
+
         Args:
             name (str): Entry point name of the plugin.
 
         Returns:
             LoadedPlugin | None: The running plugin, or None if it is not running.
         """
-        return self._plugins.get(name)
+        loaded = self._plugins.get(name)
+        if loaded is not None:
+            return loaded
+
+        if self._screen_manager is not None:
+            screen = self._screen_manager.get(name)
+            if screen is not None:
+                return self._screen_entry(name, screen)
+
+        return None
 
     def running(self, category: str | None = None) -> list[LoadedPlugin]:
         """
@@ -87,11 +99,28 @@ class PluginManager:
         Returns:
             list[LoadedPlugin]: The matching running plugins, in start order.
         """
-        return [
+        plugins = [
             loaded
             for loaded in self._plugins.values()
             if category is None or loaded.category == category
         ]
+
+        if category in (None, "screens") and self._screen_manager is not None:
+            plugins += [
+                self._screen_entry(name, self._screen_manager.get(name))
+                for name in self._screen_manager.names()
+            ]
+
+        return plugins
+
+    def _screen_entry(self, name: str, screen: ScreenPlugin) -> LoadedPlugin:
+        """Wrap a ScreenManager-owned screen so it looks like any other loaded plugin."""
+        return LoadedPlugin(
+            name=name,
+            category="screens",
+            group=PLUGIN_GROUPS["screens"],
+            instance=screen,
+        )
 
     async def start(self) -> None:
         """
@@ -176,20 +205,33 @@ class PluginManager:
         kwargs = dict(renderer_config) if isinstance(renderer_config, dict) else {}
         kwargs["data_dir"] = self._data_dir
 
-        self._renderer = self._registry.create(
-            PLUGIN_GROUPS["renderer"], renderer_name, **kwargs
-        )
+        try:
+            self._renderer = self._registry.create(
+                PLUGIN_GROUPS["renderer"], renderer_name, **kwargs
+            )
+        except Exception:
+            self._logger.exception(
+                f"Failed to create renderer '{renderer_name}', continuing without a display"
+            )
+            self._renderer = None
+            return
 
-        self._screen_manager = ScreenManager(
-            self._bus,
-            self._registry,
-            self._renderer,
-            self._vm,
-            cm=self._cm,
-            asset_manager=self._asset_manager,
-            data_dir=self._data_dir,
-        )
-        await self._screen_manager.start()
+        try:
+            self._screen_manager = ScreenManager(
+                self._bus,
+                self._registry,
+                self._renderer,
+                self._vm,
+                cm=self._cm,
+                asset_manager=self._asset_manager,
+                data_dir=self._data_dir,
+            )
+            await self._screen_manager.start()
+        except Exception:
+            self._logger.exception(
+                "Failed to start screen manager, continuing without a display"
+            )
+            self._screen_manager = None
 
     def _plugin_kwargs(self, plugin_name: str) -> dict[str, Any]:
         """
