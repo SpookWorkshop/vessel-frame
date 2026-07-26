@@ -1,10 +1,10 @@
-import { useState } from 'preact/hooks';
+import { useState, useRef } from 'preact/hooks';
 import { setConfigValue, AuthError } from '../api';
 import { useAppContext } from '../context';
 import { ZoneEditor } from './ZoneEditor';
 import { BoundsEditor } from './BoundsEditor';
 
-// Map-type field types that save themselves via their own modal.
+// Map-type field types that save themselves via their own modal
 const MODAL_FIELD_TYPES = ['zone', 'bbox'];
 
 function fmtRadius(m) {
@@ -12,7 +12,7 @@ function fmtRadius(m) {
 }
 
 export function ConfigForm({ schema, config, pluginName, mapboxKey }) {
-  const { onAuthError } = useAppContext();
+  const { onAuthError, requireRestart } = useAppContext();
 
   const [values, setValues] = useState(() => {
     const initial = {};
@@ -24,8 +24,11 @@ export function ConfigForm({ schema, config, pluginName, mapboxKey }) {
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState(null); // 'success' | 'error' | null
 
+  const editedKeys = useRef(new Set());
+
   function handleChange(key, value) {
     setValues(v => ({ ...v, [key]: value }));
+    editedKeys.current.add(key);
     setStatus(null);
   }
 
@@ -39,6 +42,15 @@ export function ConfigForm({ schema, config, pluginName, mapboxKey }) {
         await setConfigValue(`${pluginName}.${field.key}`, values[field.key]);
       }
       setStatus('success');
+
+      // Exclude modals as they save on close
+      const needsRestart = schema.fields.some(
+        f => !MODAL_FIELD_TYPES.includes(f.type)
+          && f.restart_required
+          && editedKeys.current.has(f.key)
+      );
+      editedKeys.current.clear();
+      if (needsRestart) requireRestart();
     } catch (err) {
       if (err instanceof AuthError) { onAuthError(); return; }
       setStatus('error');
@@ -134,6 +146,7 @@ function FormField({ field, value, onChange, disabled, mapboxKey, pluginName, co
 }
 
 function ZoneField({ field, value, onChange, disabled, mapboxKey, pluginName }) {
+  const { requireRestart } = useAppContext();
   const [modalOpen, setModalOpen] = useState(false);
   const hasKey = !!mapboxKey;
 
@@ -164,7 +177,10 @@ function ZoneField({ field, value, onChange, disabled, mapboxKey, pluginName }) 
           mapboxKey={mapboxKey}
           pluginName={pluginName}
           fieldKey={field.key}
-          onSave={newValue => { onChange(newValue); }}
+          onSave={newValue => {
+            onChange(newValue);
+            if (field.restart_required) requireRestart();
+          }}
           onClose={() => setModalOpen(false)}
         />
       )}
@@ -199,6 +215,7 @@ function fmtBbox(v) {
 }
 
 function BboxField({ field, value, onChange, disabled, mapboxKey, pluginName, config }) {
+  const { requireRestart } = useAppContext();
   const [modalOpen, setModalOpen] = useState(false);
   const hasKey = !!mapboxKey;
   const rendererDims = getRendererDimensions(config);
@@ -237,7 +254,10 @@ function BboxField({ field, value, onChange, disabled, mapboxKey, pluginName, co
           fieldKey={field.key}
           rendererW={rendererDims.w}
           rendererH={rendererDims.h}
-          onSave={newValue => { onChange(newValue); }}
+          onSave={newValue => {
+            onChange(newValue);
+            if (field.restart_required) requireRestart();
+          }}
           onClose={() => setModalOpen(false)}
         />
       )}

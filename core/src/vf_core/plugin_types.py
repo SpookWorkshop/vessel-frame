@@ -115,6 +115,7 @@ class ConfigField:
     description: str = ""
     options: list[Any] | None = None  # For SELECT
     validation: dict[str, Any] | None = None
+    restart_required: bool = True # Whether restart is essential for changes to be applied
 
     def to_dict(self) -> dict:
         return {
@@ -126,6 +127,7 @@ class ConfigField:
             "description": self.description,
             "options": self.options,
             "validation": self.validation,
+            "restart_required": self.restart_required,
         }
 
 

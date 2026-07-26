@@ -102,7 +102,7 @@ export function PluginsPage() {
 // -------------------------------------------------------
 
 function SystemSettings({ systemConfig }) {
-  const { onAuthError } = useAppContext();
+  const { onAuthError, requireRestart } = useAppContext();
   const [mapboxKey, setMapboxKey] = useState(systemConfig?.mapbox_api_key ?? '');
   const [saving, setSaving] = useState(false);
   const [status, setStatus] = useState(null);
@@ -112,8 +112,10 @@ function SystemSettings({ systemConfig }) {
     setSaving(true);
     setStatus(null);
     try {
+      const changed = mapboxKey !== (systemConfig?.mapbox_api_key ?? '');
       await setSystemValue('mapbox_api_key', mapboxKey);
       setStatus('success');
+      if (changed) requireRestart();
     } catch (err) {
       if (err instanceof AuthError) { onAuthError(); return; }
       setStatus('error');

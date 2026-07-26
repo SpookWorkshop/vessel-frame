@@ -6,9 +6,14 @@ import { AuthPage } from './pages/AuthPage';
 import { PluginsPage } from './pages/PluginsPage';
 import { NetworkPage } from './pages/NetworkPage';
 
+const RESTART_PENDING_KEY = 'restart_pending';
+
 export function App() {
   const [authed, setAuthed] = useState(!!getToken());
   const [restartState, setRestartState] = useState(null);
+  const [restartPending, setRestartPending] = useState(
+    () => localStorage.getItem(RESTART_PENDING_KEY) === '1'
+  );
 
   function handleAuth() {
     setAuthed(true);
@@ -17,6 +22,14 @@ export function App() {
   function handleAuthError() {
     clearToken();
     setAuthed(false);
+  }
+
+  // Store in local storage so refresh doesn't clear the banner.
+  // Prompts the first time but user can defer
+  function requireRestart() {
+    if (!restartPending) setRestartState('confirm');
+    setRestartPending(true);
+    localStorage.setItem(RESTART_PENDING_KEY, '1');
   }
 
   async function handleRestartConfirm() {
@@ -28,6 +41,7 @@ export function App() {
       return;
     }
     if (await waitForBackend()) {
+      localStorage.removeItem(RESTART_PENDING_KEY);
       window.location.reload();
     } else {
       setRestartState('failed');
@@ -39,9 +53,10 @@ export function App() {
   }
 
   return (
-    <AppContext.Provider value={{ onAuthError: handleAuthError }}>
+    <AppContext.Provider value={{ onAuthError: handleAuthError, requireRestart }}>
       <Router base="/">
         <Header onLogout={handleAuthError} onRestart={() => setRestartState('confirm')} />
+        {restartPending && <RestartBanner onRestart={() => setRestartState('confirm')} />}
         <main class="page-content">
           <Route path="/" component={PluginsPage} />
           <Route path="/network" component={NetworkPage} />
@@ -50,6 +65,7 @@ export function App() {
       {restartState && (
         <RestartOverlay
           state={restartState}
+          pending={restartPending}
           onConfirm={handleRestartConfirm}
           onDismiss={() => setRestartState(null)}
         />
@@ -62,7 +78,18 @@ export function App() {
 // Restart
 // -------------------------------------------------------
 
-function RestartOverlay({ state, onConfirm, onDismiss }) {
+function RestartBanner({ onRestart }) {
+  return (
+    <div class="restart-bar">
+      <div class="restart-bar-inner">
+        <span>Restart required for changes to take effect</span>
+        <button onClick={onRestart}>Restart now</button>
+      </div>
+    </div>
+  );
+}
+
+function RestartOverlay({ state, pending, onConfirm, onDismiss }) {
   return (
     <div class="restart-backdrop">
       <article class="restart-dialog">
@@ -74,7 +101,9 @@ function RestartOverlay({ state, onConfirm, onDismiss }) {
               It will be briefly unresponsive during this process.
             </p>
             <div class="restart-actions">
-              <button class="secondary" onClick={onDismiss}>Cancel</button>
+              <button class="secondary" onClick={onDismiss}>
+                {pending ? 'Later' : 'Cancel'}
+              </button>
               <button onClick={onConfirm}>Restart</button>
             </div>
           </>
