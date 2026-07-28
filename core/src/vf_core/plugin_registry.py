@@ -102,14 +102,14 @@ class PluginRegistry:
             Any: The instantiated plugin object.
         """
         factory = self.load_factory(group, name)
-        kwargs = self._coerce_kwargs(name, kwargs)
+        kwargs = self.coerce(name, kwargs)
         plugin = factory(**kwargs)
 
         self._logger.info(f"Created plugin '{name}': {type(plugin).__name__}")
 
         return plugin
 
-    def _coerce_kwargs(self, name: str, kwargs: dict[str, Any]) -> dict[str, Any]:
+    def coerce(self, name: str, kwargs: dict[str, Any]) -> dict[str, Any]:
         """
         Coerce plugin kwargs to the types declared in the plugin's schema.
 

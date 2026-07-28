@@ -23,18 +23,40 @@ class PeriodicRenderStrategy:
         self._min_interval = min_interval
 
         self._dirty_event = asyncio.Event()
+        self._interval_event = asyncio.Event()
 
         self._task: asyncio.Task | None = None
         self._last_render_time = 0.0
 
-    def request_render(self) -> None:
+    def request_render(self, immediate: bool = False) -> None:
         """
         Request a render.
 
         Marks the strategy as needing a render. Actual rendering is deferred and
         scheduled according to the minimum interval.
+
+        Args:
+            immediate (bool): Skip the interval for this render. For renders the
+                user directly asked for, such as a config change they want to
+                see, rather than incoming data.
         """
+        if immediate:
+            self._last_render_time = 0.0
+            self._interval_event.set()
+
         self._dirty_event.set()
+
+    def set_interval(self, min_interval: float) -> None:
+        """
+        Change the minimum interval between renders.
+
+        Takes effect immediately, including for a wait already in progress.
+
+        Args:
+            min_interval (float): New minimum seconds between renders.
+        """
+        self._min_interval = min_interval
+        self._interval_event.set()
 
     async def start(self) -> None:
         """
@@ -82,13 +104,20 @@ class PeriodicRenderStrategy:
                 self._logger.exception("Render failed")
 
     async def _wait_for_interval(self) -> None:
-        """Sleep until the minimum interval since the last render has passed."""
-        current_time = time.monotonic()
-        time_since_last = current_time - self._last_render_time
+        """
+        Sleep until the minimum interval since the last render has passed.
 
-        if time_since_last < self._min_interval:
-            remaining = self._min_interval - time_since_last
-            await asyncio.sleep(remaining)
+        Re-checks whenever the interval changes, so shortening it takes effect immediately
+        """
+        while True:
+            self._interval_event.clear()
+
+            remaining = self._min_interval - (time.monotonic() - self._last_render_time)
+            if remaining <= 0:
+                return
+
+            with suppress(TimeoutError):
+                await asyncio.wait_for(self._interval_event.wait(), timeout=remaining)
 
     async def _initiate_render(self) -> None:
         """Invoke the render function and update the last render timestamp."""

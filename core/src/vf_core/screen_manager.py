@@ -56,31 +56,10 @@ class ScreenManager:
             self._logger.warning("No screens configured in plugins.screens")
             return
 
-        system_config = self._cm.get("SYSTEM") or {}
-
         for screen_name in configured_screens:
-            try:
-                plugin_config = self._cm.get(screen_name)
-                kwargs = dict(plugin_config) if isinstance(plugin_config, dict) else {}
-
-                # Inject system-level values that screens might need
-                if "mapbox_api_key" not in kwargs:
-                    kwargs["mapbox_api_key"] = system_config.get("mapbox_api_key", "")
-
-                screen: ScreenPlugin = self._registry.create(
-                    GROUP_SCREENS,
-                    screen_name,
-                    renderer=self._renderer,
-                    vm=self._vm,
-                    bus=self._bus,
-                    asset_manager=self._asset_manager,
-                    data_dir=self._data_dir,
-                    **kwargs
-                )
+            screen = self._create_screen(screen_name)
+            if screen is not None:
                 self._screens[screen_name] = screen
-                self._logger.info(f"Loaded screen: {screen_name}")
-            except Exception:
-                self._logger.exception(f"Failed to load screen '{screen_name}'")
 
         self._command_task = asyncio.create_task(self._command_loop())
         self._error_task = asyncio.create_task(self._error_loop())
@@ -109,6 +88,84 @@ class ScreenManager:
                 await self._active_screen.deactivate()
             except Exception:
                 self._logger.exception("Error deactivating screen")
+
+    def _create_screen(self, screen_name: str) -> ScreenPlugin | None:
+        """
+        Build a screen from its config. Returns None if it could not be built.
+
+        Args:
+            screen_name (str): Entry point name of the screen.
+        """
+        try:
+            plugin_config = self._cm.get(screen_name)
+            kwargs = dict(plugin_config) if isinstance(plugin_config, dict) else {}
+
+            # Inject system-level values that screens might need
+            system_config = self._cm.get("SYSTEM") or {}
+            if "mapbox_api_key" not in kwargs:
+                kwargs["mapbox_api_key"] = system_config.get("mapbox_api_key", "")
+
+            screen: ScreenPlugin = self._registry.create(
+                GROUP_SCREENS,
+                screen_name,
+                renderer=self._renderer,
+                vm=self._vm,
+                bus=self._bus,
+                asset_manager=self._asset_manager,
+                data_dir=self._data_dir,
+                **kwargs
+            )
+            self._logger.info(f"Loaded screen: {screen_name}")
+            return screen
+        except Exception:
+            self._logger.exception(f"Failed to load screen '{screen_name}'")
+            return None
+
+    async def reload_screen(self, name: str) -> bool:
+        """
+        Rebuild a loaded screen from its current config.
+
+        Used for screens that can't apply config to a running instance. The
+        replacement keeps the original position in the navigation order, and is
+        re-activated if the screen being replaced was the active one.
+
+        Args:
+            name (str): Entry point name of the screen to rebuild.
+
+        Returns:
+            bool: True if the screen was replaced.
+        """
+        old = self._screens.get(name)
+        if old is None:
+            return False
+
+        was_active = old is self._active_screen
+
+        if was_active:
+            try:
+                await old.deactivate()
+            except Exception:
+                self._logger.exception(f"Error deactivating '{name}' before rebuild")
+
+        screen = self._create_screen(name)
+        if screen is None:
+            # Keep the old instance rather than leaving a gap in the screen list.
+            # It is deactivated if it was active, so navigation still recovers it.
+            self._logger.error(f"Could not rebuild '{name}', keeping the previous instance")
+            return False
+
+        # Assigning to an existing key keeps its position, so navigation order holds.
+        self._screens[name] = screen
+
+        if was_active:
+            self._active_screen = screen
+            try:
+                await screen.activate()
+            except Exception:
+                self._logger.exception(f"Failed to activate rebuilt screen '{name}'")
+
+        self._logger.info(f"Rebuilt screen '{name}' with new config")
+        return True
 
     def get(self, name: str) -> ScreenPlugin | None:
         """Look up a loaded screen by its entry point name."""
