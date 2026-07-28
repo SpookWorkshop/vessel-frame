@@ -4,9 +4,15 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from vf_core.config_manager import ConfigManager
+from vf_core.plugin_manager import PluginManager
 from vf_core.plugin_registry import PluginRegistry
 from vf_core.plugin_types import GROUP_SCHEMAS, ConfigField, ConfigFieldType
-from vf_core.web_admin.dependencies import get_config_manager, get_plugin_registry, verify_token
+from vf_core.web_admin.dependencies import (
+    get_config_manager,
+    get_plugin_manager,
+    get_plugin_registry,
+    verify_token,
+)
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -26,6 +32,8 @@ class ConfigUpdateResponse(BaseModel):
     success: bool
     path: str
     value: Any
+    applied: bool = False
+    restart_required: bool = True
 
 
 @router.get("/", dependencies=[Depends(verify_token)])
@@ -69,17 +77,20 @@ async def update_config(
     update: ConfigUpdate,
     cm: ConfigManager = Depends(get_config_manager),
     registry: PluginRegistry = Depends(get_plugin_registry),
+    pm: PluginManager = Depends(get_plugin_manager),
 ):
     """
     Update a config value and save the changes.
 
     Validates the config path against known plugin schemas, applies the new
-    value, and saves the updated config file.
+    value, and saves the updated config file. If the plugin supports updates
+    without restarts, the data is also passed to the instance so it can be processed.
 
     Args:
         update (ConfigUpdate): The config path and value to update.
         cm (ConfigManager): Injected config manager dependency.
         registry (PluginRegistry): Injected plugin registry dependency.
+        pm (PluginManager): Injected plugin manager dependency.
 
     Returns:
         ConfigUpdateResponse: Confirmation of the updated value.
@@ -105,9 +116,24 @@ async def update_config(
         value = _coerce_config_value(update.path, update.value, registry)
         cm.set(update.path, value)
         cm.save()
-        return {"success": True, "path": update.path, "value": value}
     except Exception as e:
         raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(e)) from e
+
+    # Always save (even if plugin instance couldn't be updated) to changes persist after restart
+    plugin_name, field_key = update.path.split(".", 1)
+    try:
+        applied = pm.config_changed(plugin_name, field_key)
+    except Exception:
+        logger.exception(f"Failed to notify plugin manager about '{update.path}'")
+        applied = False
+
+    return {
+        "success": True,
+        "path": update.path,
+        "value": value,
+        "applied": applied,
+        "restart_required": not applied,
+    }
 
 
 def _require_dict_keys(value: Any, keys: tuple[str, ...], label: str) -> None:

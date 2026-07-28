@@ -37,18 +37,21 @@ export function ConfigForm({ schema, config, pluginName, mapboxKey }) {
     setSaving(true);
     setStatus(null);
     try {
-      for (const field of schema.fields) {
-        if (MODAL_FIELD_TYPES.includes(field.type)) continue;
-        await setConfigValue(`${pluginName}.${field.key}`, values[field.key]);
-      }
-      setStatus('success');
+      let needsRestart = false;
 
-      // Exclude modals as they save on close
-      const needsRestart = schema.fields.some(
-        f => !MODAL_FIELD_TYPES.includes(f.type)
-          && f.restart_required
-          && editedKeys.current.has(f.key)
-      );
+      for (const field of schema.fields) {
+        // Modal fields save themselves on close and flag a restart
+        if (MODAL_FIELD_TYPES.includes(field.type)) continue;
+
+        const res = await setConfigValue(`${pluginName}.${field.key}`, values[field.key]);
+
+        if (editedKeys.current.has(field.key)
+            && (res?.restart_required ?? field.restart_required)) {
+          needsRestart = true;
+        }
+      }
+
+      setStatus('success');
       editedKeys.current.clear();
       if (needsRestart) requireRestart();
     } catch (err) {
@@ -177,9 +180,9 @@ function ZoneField({ field, value, onChange, disabled, mapboxKey, pluginName }) 
           mapboxKey={mapboxKey}
           pluginName={pluginName}
           fieldKey={field.key}
-          onSave={newValue => {
+          onSave={(newValue, res) => {
             onChange(newValue);
-            if (field.restart_required) requireRestart();
+            if (res?.restart_required ?? field.restart_required) requireRestart();
           }}
           onClose={() => setModalOpen(false)}
         />
@@ -254,9 +257,9 @@ function BboxField({ field, value, onChange, disabled, mapboxKey, pluginName, co
           fieldKey={field.key}
           rendererW={rendererDims.w}
           rendererH={rendererDims.h}
-          onSave={newValue => {
+          onSave={(newValue, res) => {
             onChange(newValue);
-            if (field.restart_required) requireRestart();
+            if (res?.restart_required ?? field.restart_required) requireRestart();
           }}
           onClose={() => setModalOpen(false)}
         />
