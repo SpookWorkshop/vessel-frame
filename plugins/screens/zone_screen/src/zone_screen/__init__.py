@@ -64,20 +64,25 @@ class ZoneScreen:
             self._render, renderer.MIN_RENDER_INTERVAL + update_interval
         )
 
-        lat = float(zone["lat"]) if zone else 0.0
-        lon = float(zone["lon"]) if zone else 0.0
-        rad = float(zone["rad"]) if zone else 0.0
         self._zone_name = zone_name
-        self._zone_lat = lat
-        self._zone_lon = lon
+        self._zone_lat, self._zone_lon, self._zone_rad = self._parse_zone(zone)
         self._heading_offset = float(heading_offset)
-        self._vessel_manager.register_zone(zone_name, lat, lon, rad)
+        self._vessel_manager.register_zone(
+            self._zone_name, self._zone_lat, self._zone_lon, self._zone_rad
+        )
 
         canvas_w, canvas_h = self._renderer.canvas.size
         self._orientation = "landscape" if canvas_w > canvas_h else "portrait"
         self._profile = self._select_profile(canvas_w, canvas_h)
         self._layout = None
         self._scale = 0.0
+
+    @staticmethod
+    def _parse_zone(zone: dict | None) -> tuple[float, float, float]:
+        """Read centre and radius out of a zone config dict, defaulting to zeroes."""
+        if not zone:
+            return 0.0, 0.0, 0.0
+        return float(zone["lat"]), float(zone["lon"]), float(zone["rad"])
 
     def _select_profile(self, w: int, h: int) -> str:
         """Pick a layout profile from the canvas size.
@@ -109,6 +114,35 @@ class ZoneScreen:
             self._task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._task
+
+    async def apply_config(self, config: dict[str, Any]) -> None:
+        """Take new config without being rebuilt.
+
+        Args:
+            config (dict[str, Any]): This plugin's config section.
+        """
+        zone_name = str(config.get("zone_name", self._zone_name))
+        lat, lon, rad = self._parse_zone(config.get("zone"))
+        heading_offset = float(config.get("heading_offset", self._heading_offset))
+
+        zone_changed = (
+            zone_name != self._zone_name
+            or (lat, lon, rad) != (self._zone_lat, self._zone_lon, self._zone_rad)
+        )
+        if not zone_changed and heading_offset == self._heading_offset:
+            return
+
+        if zone_changed:
+            if zone_name != self._zone_name:
+                self._vessel_manager.unregister_zone(self._zone_name)
+
+            self._zone_name = zone_name
+            self._zone_lat, self._zone_lon, self._zone_rad = lat, lon, rad
+            self._vessel_manager.register_zone(zone_name, lat, lon, rad)
+            self._logger.info(f"Zone changed to '{zone_name}' ({lat}, {lon}, {rad}m)")
+
+        self._heading_offset = heading_offset
+        self._render_strategy.request_render(immediate=True)
 
     async def _update_loop(self) -> None:
         """Internal loop that receives zone events and requests renders."""
@@ -182,7 +216,8 @@ def get_config_schema() -> ConfigSchema:
                 key="zone_name",
                 label="Zone Name",
                 field_type=ConfigFieldType.STRING,
-                default="zone"
+                default="zone",
+                restart_required=False,
             ),
             ConfigField(
                 key="zone",
@@ -191,6 +226,7 @@ def get_config_schema() -> ConfigSchema:
                 default=None,
                 required=False,
                 description="Centre position and radius of the monitoring zone",
+                restart_required=False,
             ),
             ConfigField(
                 key="heading_offset",
@@ -200,6 +236,7 @@ def get_config_schema() -> ConfigSchema:
                 required=False,
                 description="Degrees to rotate the 13\" landscape compass rose so its "
                             "orientation matches how the frame physically faces.",
+                restart_required=False,
             ),
         ],
     )

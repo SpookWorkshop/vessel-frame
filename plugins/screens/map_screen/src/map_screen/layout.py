@@ -65,6 +65,10 @@ class MapLayout(TextRenderingMixin):
         self._dot_halo = max(1, self._px(1))  # subtler than the polygon halo
         self._label_gap = self._px(7)
 
+    def set_bounds(self, bounds: Bounds) -> None:
+        """Point the layout at new bounds. Only affects projection, not geometry."""
+        self._bounds = bounds
+
     def _px(self, v: float) -> int:
         return max(1, round(v * self._scale))
 

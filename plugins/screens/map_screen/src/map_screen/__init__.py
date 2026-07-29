@@ -62,35 +62,51 @@ class MapScreen:
         if len(mapbox_api_key) == 0:
             self._logger.warning("Mapbox API Key not set. Map backgrounds may be unavailable")
 
-        map_style = map_style.removeprefix("mapbox://styles/")
+        self._mapbox_api_key = mapbox_api_key
+        self._cache_dir = data_dir / "map_cache"
+        self._map_style = map_style.removeprefix("mapbox://styles/")
         self._bounds = Bounds.parse(bounds, self._logger)
-        if not self._bounds.valid:
-            self._logger.warning(
-                "Map bounds are not configured or invalid. Set the bounds field in "
-                "config. Vessels will not be drawn until bounds are configured."
-            )
+        self._warn_if_bounds_invalid()
 
         # The layout owns the geometry, so its plate sizes (one per orientation)
         # drive the image dimensions the cache requests.
         self._layout = MapLayout(renderer=renderer, asset_manager=asset_manager, bounds=self._bounds)
         canvas = renderer.canvas
         short_edge, long_edge = min(canvas.width, canvas.height), max(canvas.width, canvas.height)
-        self._tiles = MapImageCache(
-            cache_dir=data_dir / "map_cache",
-            map_style=map_style,
-            mapbox_key=mapbox_api_key,
+        self._portrait_plate = self._layout.plate_size(short_edge, long_edge)
+        self._landscape_plate = self._layout.plate_size(long_edge, short_edge)
+
+        self._tiles = self._build_tiles()
+        self._refresh_tiles()
+
+        self._update_interval = float(update_interval)
+        self._render_strategy = PeriodicRenderStrategy(
+            self._render, max(self._update_interval, renderer.MIN_RENDER_INTERVAL)
+        )
+
+    def _warn_if_bounds_invalid(self) -> None:
+        if not self._bounds.valid:
+            self._logger.warning(
+                "Map bounds are not configured or invalid. Set the bounds field in "
+                "config. Vessels will not be drawn until bounds are configured."
+            )
+
+    def _build_tiles(self) -> MapImageCache:
+        """Build a tile cache for the current bounds and style."""
+        return MapImageCache(
+            cache_dir=self._cache_dir,
+            map_style=self._map_style,
+            mapbox_key=self._mapbox_api_key,
             bounds=self._bounds,
-            portrait_plate=self._layout.plate_size(short_edge, long_edge),
-            landscape_plate=self._layout.plate_size(long_edge, short_edge),
+            portrait_plate=self._portrait_plate,
+            landscape_plate=self._landscape_plate,
             logger=self._logger,
         )
+
+    def _refresh_tiles(self) -> None:
+        """Download any missing images and load them. Blocks during processing."""
         self._tiles.ensure()
         self._tiles.load()
-
-        interval = float(update_interval) if isinstance(update_interval, str) else update_interval
-        self._render_strategy = PeriodicRenderStrategy(
-            self._render, max(interval, renderer.MIN_RENDER_INTERVAL)
-        )
 
     # --- lifecycle ---------------------------------------------------------
     async def activate(self) -> None:
@@ -112,6 +128,39 @@ class MapScreen:
             self._task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._task
+
+    async def apply_config(self, config: dict[str, Any]) -> None:
+        """Take new config without being rebuilt.
+
+        Args:
+            config (dict[str, Any]): This plugin's config section.
+        """
+        interval = float(config.get("update_interval", self._update_interval))
+        if interval != self._update_interval:
+            self._update_interval = interval
+            self._render_strategy.set_interval(
+                max(interval, self._renderer.MIN_RENDER_INTERVAL)
+            )
+            self._logger.info(f"Update interval changed to {interval}s")
+
+        bounds = Bounds.parse(config.get("bounds"), self._logger)
+        style = str(config.get("map_style", self._map_style)).removeprefix("mapbox://styles/")
+
+        if bounds == self._bounds and style == self._map_style:
+            return
+
+        self._bounds = bounds
+        self._map_style = style
+        self._layout.set_bounds(bounds)
+        self._warn_if_bounds_invalid()
+
+        # Map changes need new images to be downloaded which is a blocking call.
+        # Put it in a thread to avoid blocking main loop.
+        self._tiles = self._build_tiles()
+        await asyncio.to_thread(self._refresh_tiles)
+
+        self._logger.info(f"Map bounds/style changed, redrawing ({style})")
+        self._render_strategy.request_render(immediate=True)
 
     async def _update_loop(self) -> None:
         """Internal loop that receives update events and requests renders."""
@@ -145,6 +194,7 @@ def get_config_schema() -> ConfigSchema:
                 label="Min Update Interval",
                 field_type=ConfigFieldType.FLOAT,
                 default=300.0,
+                restart_required=False,
             ),
             ConfigField(
                 key="bounds",
@@ -153,6 +203,7 @@ def get_config_schema() -> ConfigSchema:
                 default=None,
                 required=False,
                 description="Geographic bounding box for the map. Requires a Mapbox API key and an active renderer.",
+                restart_required=False,
             ),
             ConfigField(
                 key="map_style",
@@ -160,6 +211,7 @@ def get_config_schema() -> ConfigSchema:
                 field_type=ConfigFieldType.STRING,
                 default="mapbox/light-v11",
                 description="Mapbox style for the map tiles. Choose a style matching the panel's colour capability (e.g. Spectra 6 / Gallery 7 / Black & White).",
+                restart_required=False,
             ),
         ],
     )

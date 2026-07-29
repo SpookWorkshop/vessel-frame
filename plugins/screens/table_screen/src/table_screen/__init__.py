@@ -60,9 +60,9 @@ class TableScreen:
         self._task: asyncio.Task[None] | None = None
         self._palette = renderer.palette
 
-        interval = float(update_interval) if isinstance(update_interval, str) else update_interval
+        self._update_interval = float(update_interval)
         self._render_strategy = PeriodicRenderStrategy(
-            self._render, max(interval, renderer.MIN_RENDER_INTERVAL)
+            self._render, max(self._update_interval, renderer.MIN_RENDER_INTERVAL)
         )
 
         canvas_w, canvas_h = renderer.canvas.size
@@ -98,6 +98,22 @@ class TableScreen:
             self._task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._task
+
+    async def apply_config(self, config: dict[str, Any]) -> None:
+        """Take new config without being rebuilt.
+
+        Args:
+            config (dict[str, Any]): This plugin's config section.
+        """
+        interval = float(config.get("update_interval", self._update_interval))
+        if interval == self._update_interval:
+            return
+
+        self._update_interval = interval
+        self._render_strategy.set_interval(
+            max(interval, self._renderer.MIN_RENDER_INTERVAL)
+        )
+        self._logger.info(f"Update interval changed to {interval}s")
 
     async def _update_loop(self) -> None:
         """Internal loop that receives update events and requests renders."""
@@ -146,7 +162,8 @@ def get_config_schema() -> ConfigSchema:
                 key="update_interval",
                 label="Min Update Interval",
                 field_type=ConfigFieldType.FLOAT,
-                default=300.0
+                default=300.0,
+                restart_required=False,
             ),
         ],
     )
