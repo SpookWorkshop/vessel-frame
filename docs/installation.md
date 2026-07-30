@@ -153,14 +153,18 @@ Type=simple
 User=[YOUR USERNAME]
 WorkingDirectory=/home/[YOUR USERNAME]/vessel-frame
 ExecStart=/home/[YOUR USERNAME]/vessel-frame/.venv/bin/vf
-Restart=on-failure
-RestartSec=10
+Restart=always
+RestartSec=3
 StandardOutput=journal
 StandardError=journal
 
 [Install]
 WantedBy=multi-user.target
 ```
+Restart=always is required, not optional. The admin panel's Restart button works
+by exiting the process and relying on systemd to start it again.
+Run "systemctl stop vessel-frame" to actually stop it if you need to.
+
 Enable and start the service:
 ```bash
 sudo systemctl daemon-reload

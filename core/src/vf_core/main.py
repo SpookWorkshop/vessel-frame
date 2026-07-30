@@ -14,29 +14,24 @@ import logging
 import os
 import signal
 import sys
-from contextlib import suppress
 from functools import partial
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+from .app_control import AppControl
 from .asset_manager import AssetManager
 from .config_manager import ConfigManager
 from .message_bus import MessageBus
 from .network_manager import NetworkManager
 from .plugin_manager import PluginManager
-from .plugin_types import (
-    GROUP_CONTROLLERS,
-    GROUP_PROCESSORS,
-    GROUP_RENDERER,
-    GROUP_SOURCES,
-    Plugin,
-    RendererPlugin,
-)
-from .screen_manager import ScreenManager
+from .plugin_registry import PluginRegistry
 from .vessel_manager import VesselManager
 from .vessel_repository import VesselRepository
 from .web_admin import auth
 from .web_admin.main import start_admin_server
+
+# How long to wait for clean shutdown before forcing it
+ADMIN_SHUTDOWN_TIMEOUT = 5.0
 
 
 def _default_data_dir() -> Path:
@@ -67,7 +62,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
 
 
 def _log_admin_status(
-    task: asyncio.Task, logger: logging.Logger
+    task: asyncio.Task, logger: logging.Logger, control: AppControl
 ) -> None:
     """
     Log the outcome if the admin server exits unexpectedly.
@@ -75,8 +70,8 @@ def _log_admin_status(
     Logs a warning when the task stops cleanly but unexpectedly and logs an
     exception on crash.
     """
-    if task.cancelled():
-        # Manual shutdown - nothing to report
+    if task.cancelled() or control.stopping:
+        # Requested shutdown or restart - nothing to report
         return
 
     try:
@@ -124,54 +119,6 @@ def _init_logger(level: str, log_path: Path):
             logging.getLogger(__name__).exception("Failed to set up file logging")
 
 
-async def _init_plugins(
-    config_manager: ConfigManager,
-    plugin_manager: PluginManager,
-    bus: MessageBus,
-    plugin_type: str,
-    entry_point_group: str,
-    logger: logging.Logger,
-    data_dir: Path,
-) -> list[Plugin]:
-    """
-    Instantiate and start plugins of a given type from configuration.
-
-    Reads the configured plugin names, resolves each via the plugin manager,
-    starts them and returns the list of running plugin instances.
-
-    Args:
-        config_manager (ConfigManager): Source of plugin configuration.
-        plugin_manager (PluginManager): Used to create plugin instances from entry points.
-        bus (MessageBus): Injected into each plugin's constructor kwargs.
-        plugin_type (str): The category to load the plugin from " (e.g., "sources", "processors").
-        entry_point_group (str): The Python entry point group to resolve.
-        logger (logging.Logger): Logger for status and error messages.
-
-    Returns:
-        list[Plugin]: Successfully started plugin instances (may be empty).
-    """
-
-    plugins: list[Plugin] = []
-    configured_plugins = config_manager.get(f"plugins.{plugin_type}", [])
-
-    for plugin_name in configured_plugins:
-        try:
-            plugin_config = config_manager.get(plugin_name)
-            kwargs = dict(plugin_config) if isinstance(plugin_config, dict) else {}
-            kwargs["bus"] = bus
-            kwargs["data_dir"] = data_dir
-
-            plugin = plugin_manager.create(entry_point_group, plugin_name, **kwargs)
-            await plugin.start()
-            plugins.append(plugin)
-
-            logger.info(f"Started plugin '{plugin_name}' ({plugin_type})")
-        except Exception:
-            logger.exception(f"Failed to start plugin '{plugin_name}' ({plugin_type})")
-
-    return plugins
-
-
 async def run(argv: list[str] | None = None) -> int:
     """Application entry coroutine: start services, load plugins and run until stopped.
 
@@ -186,11 +133,11 @@ async def run(argv: list[str] | None = None) -> int:
     _init_logger(args.log_level, args.log_path)
     logger = logging.getLogger(__name__)
 
-    # Setup stop event for graceful shutdown
-    stop_event = asyncio.Event()
+    # Handles requests to stop or restart, from signals or the admin panel
+    control = AppControl()
     config_manager = ConfigManager(args.config)
     bus = MessageBus()
-    plugin_manager = PluginManager()
+    plugin_registry = PluginRegistry()
     vessel_repo = VesselRepository(args.db)
     vessel_manager = VesselManager(bus, vessel_repo)
     network_manager = NetworkManager()
@@ -204,96 +151,65 @@ async def run(argv: list[str] | None = None) -> int:
         logger.exception(f"Failed to load config from {args.config}")
         return 1
 
+    plugin_manager = PluginManager(
+        registry=plugin_registry,
+        config_manager=config_manager,
+        bus=bus,
+        vessel_manager=vessel_manager,
+        asset_manager=asset_manager,
+        data_dir=args.data_dir,
+    )
+
     admin_task: asyncio.Task | None = None
-    sources: list[Plugin] = []
-    processors: list[Plugin] = []
-    controllers: list[Plugin] = []
-    screen_manager: ScreenManager | None = None
 
     try:
-        admin_task = asyncio.create_task(start_admin_server(config_manager, plugin_manager, network_manager, host="0.0.0.0"))
+        admin_task = asyncio.create_task(start_admin_server(config_manager, plugin_registry, plugin_manager, network_manager, control, host="0.0.0.0"))
         admin_task.add_done_callback(
-            partial(_log_admin_status, logger=logger)
+            partial(_log_admin_status, logger=logger, control=control)
         )
 
         await vessel_repo.start()
         await vessel_manager.start()
 
-        sources = await _init_plugins(
-            config_manager, plugin_manager, bus, "sources", GROUP_SOURCES, logger, args.data_dir
-        )
-        processors = await _init_plugins(
-            config_manager, plugin_manager, bus, "processors", GROUP_PROCESSORS, logger, args.data_dir
-        )
-        controllers = await _init_plugins(
-            config_manager, plugin_manager, bus, "controllers", GROUP_CONTROLLERS, logger, args.data_dir
-        )
-
-        if not sources:
-            logger.warning("No sources started")
-
-        # Set up the renderer
-        # configured_renderers is an array to conform to the same patterns as other plugins
-        # but only one renderer can be active, so we take the first one from the list.
-        configured_renderers = config_manager.get("plugins.renderer", None)
-        if configured_renderers:
-            configured_renderer = configured_renderers[0]
-            renderer_config = config_manager.get(configured_renderer)
-            kwargs = dict(renderer_config) if isinstance(renderer_config, dict) else {}
-            kwargs["data_dir"] = args.data_dir
-            renderer: RendererPlugin = plugin_manager.create(
-                GROUP_RENDERER, configured_renderer, **kwargs
-            )
-
-            screen_manager = ScreenManager(bus, plugin_manager, renderer, vessel_manager, cm=config_manager, asset_manager=asset_manager, data_dir=args.data_dir)
-            await screen_manager.start()
-        else:
-            logger.warning("No renderer created")
+        await plugin_manager.start()
 
         logger.info("System running. Press Ctrl+C to stop.")
 
         if sys.platform != "win32":
             loop = asyncio.get_running_loop()
             for sig in (signal.SIGINT, signal.SIGTERM):
-                loop.add_signal_handler(sig, stop_event.set)
+                loop.add_signal_handler(sig, control.request_shutdown)
 
-        await stop_event.wait()
+        await control.wait()
     except KeyboardInterrupt:
         logger.info("Received shutdown signal")
     finally:
+        if control.restart_requested:
+            logger.info("Restarting - the service manager will start a new process...")
         logger.info("Shutting down...")
+
+        # If we got here via an exception rather than a request, the admin server
+        # is still waiting on the control, so tell it to wind down too.
+        if not control.stopping:
+            control.request_shutdown()
+
         await vessel_repo.stop()
         await vessel_manager.stop()
 
-        # Stop the admin server
+        # Stop the admin server. It closes itself once the control is set, so
+        # give it a moment to drain connections before forcing the issue.
         logger.info("Stopping admin server...")
         if admin_task is not None and not admin_task.done():
-            admin_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await admin_task
+            try:
+                await asyncio.wait_for(admin_task, timeout=ADMIN_SHUTDOWN_TIMEOUT)
+            except TimeoutError:
+                logger.warning("Admin server did not stop in time, cancelled it")
+            except asyncio.CancelledError:
+                pass
 
         # Cleanup all plugins
         logger.info("Stopping plugins...")
-        for source in sources:
-            try:
-                await source.stop()
-            except Exception:
-                logger.exception("Error stopping source")
-
-        for processor in processors:
-            try:
-                await processor.stop()
-            except Exception:
-                logger.exception("Error stopping processor")
-
-        for controller in controllers:
-            try:
-                await controller.stop()
-            except Exception:
-                logger.exception("Error stopping controller")
-
-        if screen_manager is not None:
-            await screen_manager.stop()
+        await plugin_manager.stop()
         await bus.shutdown()
 
         logger.info("Shutdown complete.")

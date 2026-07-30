@@ -4,7 +4,7 @@ import { useAppContext } from '../context';
 import { ConfigForm } from './ConfigForm';
 
 export function PluginCard({ category, name, enabled, schema, config, mapboxKey, onRefresh }) {
-  const { onAuthError } = useAppContext();
+  const { onAuthError, requireRestart } = useAppContext();
   const [open, setOpen] = useState(false);
   const [toggling, setToggling] = useState(false);
   const [toggleError, setToggleError] = useState(null);
@@ -24,6 +24,8 @@ export function PluginCard({ category, name, enabled, schema, config, mapboxKey,
         await enablePlugin(category, name);
       }
       onRefresh();
+      // Plugins are only started and stopped at boot
+      requireRestart();
     } catch (err) {
       if (err instanceof AuthError) { onAuthError(); return; }
       setToggleError(err.message);

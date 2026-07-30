@@ -7,6 +7,8 @@ Run via:
     uvicorn web_admin.main:app --host 127.0.0.1 --port 8000
 """
 
+import asyncio
+from contextlib import suppress
 from pathlib import Path
 
 import uvicorn
@@ -14,9 +16,11 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from vf_core.app_control import AppControl
 from vf_core.config_manager import ConfigManager
 from vf_core.network_manager import NetworkManager
 from vf_core.plugin_manager import PluginManager
+from vf_core.plugin_registry import PluginRegistry
 from vf_core.web_admin.api import auth, system
 from vf_core.web_admin.auth import get_or_create_secret_key
 
@@ -45,32 +49,48 @@ async def spa(path: str):
 
 async def start_admin_server(
     config_manager: ConfigManager,
+    plugin_registry: PluginRegistry,
     plugin_manager: PluginManager,
     network_manager: NetworkManager,
+    app_control: AppControl,
     host: str = "127.0.0.1",
     port: int = 8000,
 ) -> None:
     """
     Start the admin server.
 
-    Attaches the core `ConfigManager` and `PluginManager` to `app.state` for use by
-    API routes.
+    Attaches the shared services from core to app.state for use by API routes.
 
     Args:
         config_manager (ConfigManager): Shared configuration manager instance.
+        plugin_registry (PluginRegistry): Shared plugin registry instance.
         plugin_manager (PluginManager): Shared plugin manager instance.
+        network_manager (NetworkManager): Shared network manager instance.
+        app_control (AppControl): Shared stop/restart control.
         host (str, optional): Host address to bind. Defaults to "127.0.0.1".
         port (int, optional): TCP port to listen on. Defaults to 8000.
     """
     secret_key = get_or_create_secret_key()
 
     app.state.config_manager = config_manager
+    app.state.plugin_registry = plugin_registry
     app.state.plugin_manager = plugin_manager
     app.state.network_manager = network_manager
+    app.state.app_control = app_control
     app.state.secret_key = secret_key
 
     config = uvicorn.Config(app, host=host, port=port, log_level="info")
     server = uvicorn.Server(config)
-
     server.install_signal_handlers = False
-    await server.serve()
+
+    serve_task = asyncio.create_task(server.serve())
+    stop_task = asyncio.create_task(app_control.wait())
+
+    await asyncio.wait({serve_task, stop_task}, return_when=asyncio.FIRST_COMPLETED)
+
+    stop_task.cancel()
+    with suppress(asyncio.CancelledError):
+        await stop_task
+
+    server.should_exit = True
+    await serve_task

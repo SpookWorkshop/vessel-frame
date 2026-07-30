@@ -233,8 +233,8 @@ Type=simple
 User=$USER
 WorkingDirectory=$HOME/vessel-frame
 ExecStart=$HOME/vessel-frame/.venv/bin/vf
-Restart=on-failure
-RestartSec=10
+Restart=always
+RestartSec=3
 StandardOutput=journal
 StandardError=journal
 

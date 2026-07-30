@@ -148,8 +148,8 @@ export function BoundsEditor({value, mapboxKey, pluginName, fieldKey, rendererW,
     };
 
     try {
-      await setConfigValue(`${pluginName}.${fieldKey}`, newValue);
-      onSave(newValue);
+      const res = await setConfigValue(`${pluginName}.${fieldKey}`, newValue);
+      onSave(newValue, res);
       dialogRef.current.close();
       onClose();
     } catch (err) {

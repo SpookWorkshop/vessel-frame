@@ -248,8 +248,8 @@ export function ZoneEditor({ value, mapboxKey, pluginName, fieldKey, onSave, onC
       rad: radiusRef.current,
     };
     try {
-      await setConfigValue(`${pluginName}.${fieldKey}`, newValue);
-      onSave(newValue);
+      const res = await setConfigValue(`${pluginName}.${fieldKey}`, newValue);
+      onSave(newValue, res);
       dialogRef.current.close();
       onClose();
     } catch (err) {

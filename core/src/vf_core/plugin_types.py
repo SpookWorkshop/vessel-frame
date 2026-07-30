@@ -34,6 +34,16 @@ GROUP_RENDERER = "vesselframe.plugins.renderer"
 GROUP_SCREENS = "vesselframe.plugins.screens"
 GROUP_SCHEMAS = "vesselframe.config.schemas"
 
+# Maps the plugin category used in config and admin panel
+# to the entry point group for each plugin category
+PLUGIN_GROUPS = {
+    "sources": GROUP_SOURCES,
+    "processors": GROUP_PROCESSORS,
+    "renderer": GROUP_RENDERER,
+    "screens": GROUP_SCREENS,
+    "controllers": GROUP_CONTROLLERS,
+}
+
 
 @runtime_checkable
 class Plugin(Protocol):
@@ -72,6 +82,25 @@ class RendererPlugin(Protocol):
 
 
 @runtime_checkable
+class ConfigurablePlugin(Protocol):
+    """
+    Protocol for plugins that can take new config without being rebuilt.
+
+    If a plugin can react to config updates without a restart then it
+    should implement this. The function is called with the new config
+    any time it changes. The whole new config is passed in so not all
+    of the values will be different.
+
+    Plugins that can't react without a restart shouldn't implement it. The
+    system will be destroyed and recreated as a fresh instance.
+    """
+
+    async def apply_config(self, config: dict[str, Any]) -> None:
+        """Apply a new config section to this running plugin."""
+        ...
+
+
+@runtime_checkable
 class ScreenPlugin(Protocol):
     async def activate(self) -> None:
         """Set this screen plugin as the currently active screen"""
@@ -105,6 +134,7 @@ class ConfigField:
     description: str = ""
     options: list[Any] | None = None  # For SELECT
     validation: dict[str, Any] | None = None
+    restart_required: bool = True # Whether restart is essential for changes to be applied
 
     def to_dict(self) -> dict:
         return {
@@ -116,6 +146,7 @@ class ConfigField:
             "description": self.description,
             "options": self.options,
             "validation": self.validation,
+            "restart_required": self.restart_required,
         }
 
 

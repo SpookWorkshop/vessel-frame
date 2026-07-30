@@ -8,7 +8,7 @@ from vf_core.config_manager import ConfigManager
 from .asset_manager import AssetManager
 from .error_screen import ErrorScreen
 from .message_bus import MessageBus
-from .plugin_manager import PluginManager
+from .plugin_registry import PluginRegistry
 from .plugin_types import GROUP_SCREENS, RendererPlugin, ScreenPlugin
 from .vessel_manager import VesselManager
 
@@ -17,7 +17,7 @@ class ScreenManager:
     def __init__(
         self,
         bus: MessageBus,
-        pm: PluginManager,
+        registry: PluginRegistry,
         renderer: RendererPlugin,
         vm: VesselManager,
         cm: ConfigManager,
@@ -26,8 +26,8 @@ class ScreenManager:
     ) -> None:
         self._logger = logging.getLogger(__name__)
         self._bus = bus
-        self._pm = pm
-        self._screens: list[ScreenPlugin] = []
+        self._registry = registry
+        self._screens: dict[str, ScreenPlugin] = {}
         self._renderer = renderer
         self._vm = vm
         self._cm = cm
@@ -56,41 +56,24 @@ class ScreenManager:
             self._logger.warning("No screens configured in plugins.screens")
             return
 
-        system_config = self._cm.get("SYSTEM") or {}
-
         for screen_name in configured_screens:
-            try:
-                plugin_config = self._cm.get(screen_name)
-                kwargs = dict(plugin_config) if isinstance(plugin_config, dict) else {}
-
-                # Inject system-level values that screens might need
-                if "mapbox_api_key" not in kwargs:
-                    kwargs["mapbox_api_key"] = system_config.get("mapbox_api_key", "")
-
-                screen: ScreenPlugin = self._pm.create(
-                    GROUP_SCREENS,
-                    screen_name,
-                    renderer=self._renderer,
-                    vm=self._vm,
-                    bus=self._bus,
-                    asset_manager=self._asset_manager,
-                    data_dir=self._data_dir,
-                    **kwargs
-                )
-                self._screens.append(screen)
-                self._logger.info(f"Loaded screen: {screen_name}")
-            except Exception:
-                self._logger.exception(f"Failed to load screen '{screen_name}'")
+            screen = self._create_screen(screen_name)
+            if screen is not None:
+                self._screens[screen_name] = screen
 
         self._command_task = asyncio.create_task(self._command_loop())
         self._error_task = asyncio.create_task(self._error_loop())
         self._cleared_task = asyncio.create_task(self._cleared_loop())
 
-        if self._screens:
-            self._active_screen = self._screens[0]
-            await self._active_screen.activate()
-        else:
+        if not self._screens:
             self._logger.warning("No screens loaded")
+            return
+
+        self._active_screen = self._ordered()[0]
+        try:
+            await self._active_screen.activate()
+        except Exception:
+            self._logger.exception("Failed to activate initial screen")
 
     async def stop(self) -> None:
         """Stop both loop tasks and deactivate the active screen."""
@@ -105,6 +88,96 @@ class ScreenManager:
                 await self._active_screen.deactivate()
             except Exception:
                 self._logger.exception("Error deactivating screen")
+
+    def _create_screen(self, screen_name: str) -> ScreenPlugin | None:
+        """
+        Build a screen from its config. Returns None if it could not be built.
+
+        Args:
+            screen_name (str): Entry point name of the screen.
+        """
+        try:
+            plugin_config = self._cm.get(screen_name)
+            kwargs = dict(plugin_config) if isinstance(plugin_config, dict) else {}
+
+            # Inject system-level values that screens might need
+            system_config = self._cm.get("SYSTEM") or {}
+            if "mapbox_api_key" not in kwargs:
+                kwargs["mapbox_api_key"] = system_config.get("mapbox_api_key", "")
+
+            screen: ScreenPlugin = self._registry.create(
+                GROUP_SCREENS,
+                screen_name,
+                renderer=self._renderer,
+                vm=self._vm,
+                bus=self._bus,
+                asset_manager=self._asset_manager,
+                data_dir=self._data_dir,
+                **kwargs
+            )
+            self._logger.info(f"Loaded screen: {screen_name}")
+            return screen
+        except Exception:
+            self._logger.exception(f"Failed to load screen '{screen_name}'")
+            return None
+
+    async def reload_screen(self, name: str) -> bool:
+        """
+        Rebuild a loaded screen from its current config.
+
+        Used for screens that can't apply config to a running instance. The
+        replacement keeps the original position in the navigation order, and is
+        re-activated if the screen being replaced was the active one.
+
+        Args:
+            name (str): Entry point name of the screen to rebuild.
+
+        Returns:
+            bool: True if the screen was replaced.
+        """
+        old = self._screens.get(name)
+        if old is None:
+            return False
+
+        was_active = old is self._active_screen
+
+        if was_active:
+            try:
+                await old.deactivate()
+            except Exception:
+                self._logger.exception(f"Error deactivating '{name}' before rebuild")
+
+        screen = self._create_screen(name)
+        if screen is None:
+            # Keep the old instance rather than leaving a gap in the screen list.
+            # It is deactivated if it was active, so navigation still recovers it.
+            self._logger.error(f"Could not rebuild '{name}', keeping the previous instance")
+            return False
+
+        # Assigning to an existing key keeps its position, so navigation order holds.
+        self._screens[name] = screen
+
+        if was_active:
+            self._active_screen = screen
+            try:
+                await screen.activate()
+            except Exception:
+                self._logger.exception(f"Failed to activate rebuilt screen '{name}'")
+
+        self._logger.info(f"Rebuilt screen '{name}' with new config")
+        return True
+
+    def get(self, name: str) -> ScreenPlugin | None:
+        """Look up a loaded screen by its entry point name."""
+        return self._screens.get(name)
+
+    def names(self) -> list[str]:
+        """Entry point names of the loaded screens, in navigation order."""
+        return list(self._screens)
+
+    def _ordered(self) -> list[ScreenPlugin]:
+        """Loaded screens in navigation order."""
+        return list(self._screens.values())
 
     async def _command_loop(self) -> None:
         """Listen for screen navigation commands."""
@@ -193,7 +266,7 @@ class ScreenManager:
         self._in_error = False
         self._error_recoverable = False
 
-        screen = self._previous_screen or (self._screens[0] if self._screens else None)
+        screen = self._previous_screen or (self._ordered()[0] if self._screens else None)
         self._previous_screen = None
 
         if screen is None:
@@ -208,24 +281,33 @@ class ScreenManager:
 
     async def _show_next_screen(self) -> None:
         """Switch to next screen."""
-        if not self._screens or len(self._screens) <= 1 or self._active_screen is None:
-            return
-
-        current_index = self._screens.index(self._active_screen)
-        await self._switch_to_screen((current_index + 1) % len(self._screens))
+        await self._step_screen(1)
 
     async def _show_previous_screen(self) -> None:
         """Switch to previous screen."""
-        if not self._screens or len(self._screens) <= 1 or self._active_screen is None:
+        await self._step_screen(-1)
+
+    async def _step_screen(self, offset: int) -> None:
+        """Switch to a screen 'offset' places from the active one (wrapping)."""
+        screens = self._ordered()
+
+        if len(screens) <= 1 or self._active_screen is None:
             return
 
-        current_index = self._screens.index(self._active_screen)
-        await self._switch_to_screen((current_index - 1) % len(self._screens))
+        try:
+            current_index = screens.index(self._active_screen)
+        except ValueError:
+            # Active screen is not in the list (system screen like the error display)
+            return
+
+        await self._switch_to_screen((current_index + offset) % len(screens))
 
     async def _switch_to_screen(self, target_index: int) -> None:
         """Switch to a specific screen."""
+        target = self._ordered()[target_index]
+
         self._logger.info(
-            f"Switching from '{type(self._active_screen).__name__ if self._active_screen else 'None'}' to '{type(self._screens[target_index]).__name__}'"
+            f"Switching from '{type(self._active_screen).__name__ if self._active_screen else 'None'}' to '{type(target).__name__}'"
         )
 
         if self._active_screen:
@@ -233,5 +315,5 @@ class ScreenManager:
                 await self._active_screen.deactivate()
             except Exception:
                 self._logger.exception("Error deactivating screen during switch")
-        self._active_screen = self._screens[target_index]
+        self._active_screen = target
         await self._active_screen.activate()

@@ -284,10 +284,24 @@ class VesselManager:
         return None
 
     def register_zone(self, zone_name, zone_lat, zone_lon, zone_rad):
-        """Register a circular monitoring zone. zone_rad is in metres."""
-        self._zones.append(
-            {"name": zone_name, "lat": zone_lat, "lon": zone_lon, "radius": zone_rad}
-        )
+        """
+        Register a circular monitoring zone. zone_rad is in metres.
+
+        Replaces any existing zone of the same name, so re-registering after a
+        config change updates the zone rather than adding a second one.
+        """
+        zone = {"name": zone_name, "lat": zone_lat, "lon": zone_lon, "radius": zone_rad}
+
+        for i, existing in enumerate(self._zones):
+            if existing["name"] == zone_name:
+                self._zones[i] = zone
+                return
+
+        self._zones.append(zone)
+
+    def unregister_zone(self, zone_name) -> None:
+        """Remove a monitoring zone by name. Does nothing if it is not registered."""
+        self._zones = [z for z in self._zones if z["name"] != zone_name]
 
     def get_vessel(self, identifier: str) -> dict[str, Any] | None:
         """Retrieve a tracked vessel by its identifier."""

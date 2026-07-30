@@ -4,16 +4,9 @@ from enum import Enum
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel
 from vf_core.config_manager import ConfigManager
-from vf_core.plugin_manager import PluginManager
-from vf_core.plugin_types import (
-    GROUP_CONTROLLERS,
-    GROUP_PROCESSORS,
-    GROUP_RENDERER,
-    GROUP_SCHEMAS,
-    GROUP_SCREENS,
-    GROUP_SOURCES,
-)
-from vf_core.web_admin.dependencies import get_config_manager, get_plugin_manager, verify_token
+from vf_core.plugin_registry import PluginRegistry
+from vf_core.plugin_types import GROUP_SCHEMAS, PLUGIN_GROUPS
+from vf_core.web_admin.dependencies import get_config_manager, get_plugin_registry, verify_token
 
 
 class PluginCategory(str, Enum):
@@ -31,22 +24,15 @@ class PluginUpdate(BaseModel):
 
 logger = logging.getLogger(__name__)
 
-PLUGIN_GROUPS = {
-    "sources": GROUP_SOURCES,
-    "processors": GROUP_PROCESSORS,
-    "renderer": GROUP_RENDERER,
-    "screens": GROUP_SCREENS,
-    "controllers": GROUP_CONTROLLERS,
-}
 router = APIRouter()
 
 
 @router.get("/schemas", dependencies=[Depends(verify_token)])
-async def get_plugin_schemas(pm: PluginManager = Depends(get_plugin_manager)):
+async def get_plugin_schemas(registry: PluginRegistry = Depends(get_plugin_registry)):
     """Get configuration schemas for all plugins"""
     schemas = {}
 
-    for entry_point in pm.iter_entry_points(GROUP_SCHEMAS):
+    for entry_point in registry.iter_entry_points(GROUP_SCHEMAS):
         try:
             name = entry_point.name
             schema_func = entry_point.load()
@@ -60,12 +46,12 @@ async def get_plugin_schemas(pm: PluginManager = Depends(get_plugin_manager)):
 
 
 @router.get("/available", dependencies=[Depends(verify_token)])
-async def get_available_plugins(pm: PluginManager = Depends(get_plugin_manager)):
+async def get_available_plugins(registry: PluginRegistry = Depends(get_plugin_registry)):
     """Get list of all available plugins (discovered via entry points)."""
     available = {"sources": [], "processors": [], "renderer": [], "screens": [], "controllers": []}
 
     for category, group in PLUGIN_GROUPS.items():
-        available[category] = pm.names(group)
+        available[category] = registry.names(group)
 
     return available
 
@@ -73,7 +59,7 @@ async def get_available_plugins(pm: PluginManager = Depends(get_plugin_manager))
 @router.put("/enable", dependencies=[Depends(verify_token)])
 async def enable_plugin(
     update: PluginUpdate,
-    pm: PluginManager = Depends(get_plugin_manager),
+    registry: PluginRegistry = Depends(get_plugin_registry),
     cm: ConfigManager = Depends(get_config_manager),
 ):
     """
@@ -81,7 +67,7 @@ async def enable_plugin(
 
     Args:
         update (PluginUpdate): Plugin category and name to enable.
-        pm (PluginManager): Injected plugin manager dependency.
+        registry (PluginRegistry): Injected plugin registry dependency.
         cm (ConfigManager): Injected config manager dependency.
 
     Returns:
@@ -93,7 +79,7 @@ async def enable_plugin(
     category = update.category.value
 
     # Make sure plugin exists
-    available = pm.names(PLUGIN_GROUPS.get(category, ""))
+    available = registry.names(PLUGIN_GROUPS.get(category, ""))
     if update.name not in available:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -113,13 +99,13 @@ async def enable_plugin(
     plugin_list.append(update.name)
     cm.set(plugin_list_key, plugin_list)
 
-    _init_plugin_config(cm, pm, update.name)
+    _init_plugin_config(cm, registry, update.name)
 
     cm.save()
     return {"success": True}
 
 
-def _init_plugin_config(cm: ConfigManager, pm: PluginManager, plugin_name: str) -> None:
+def _init_plugin_config(cm: ConfigManager, registry: PluginRegistry, plugin_name: str) -> None:
     """
     Init default configuration values for a plugin (if it has a schema).
 
@@ -129,7 +115,7 @@ def _init_plugin_config(cm: ConfigManager, pm: PluginManager, plugin_name: str) 
 
     Args:
         cm (ConfigManager): Configuration manager to write defaults into.
-        pm (PluginManager): Plugin manager used to load the schema factory.
+        registry (PluginRegistry): Plugin registry used to load the schema factory.
         plugin_name (str): Entry-point name of the plugin.
     """
     # Check if plugin already has config
@@ -138,7 +124,7 @@ def _init_plugin_config(cm: ConfigManager, pm: PluginManager, plugin_name: str) 
 
     # Load schema and set defaults
     try:
-        schema_func = pm.load_factory(GROUP_SCHEMAS, plugin_name)
+        schema_func = registry.load_factory(GROUP_SCHEMAS, plugin_name)
         schema = schema_func()
 
         for field in schema.fields:
